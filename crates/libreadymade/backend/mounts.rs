@@ -36,9 +36,8 @@ pub struct Mount {
     /// Label of the partition
     pub label: Option<String>,
     /// GPT Partition type (assume we only support GPT)
-    // TODO: make this a method? / private
     #[serde(skip)]
-    pub(crate) gpt_type: OnceCell<gpt::partition_types::Type>,
+    gpt_type: OnceCell<gpt::partition_types::Type>,
 }
 
 impl Mount {
