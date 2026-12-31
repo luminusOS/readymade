@@ -122,6 +122,17 @@ pub(crate) fn resolve_target_root(sysroot: &Path) -> Result<PathBuf> {
     }
 }
 
+pub(crate) fn verify_mounted_etc(active: &Path, mounted: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let expected = std::fs::symlink_metadata(active.join("etc"))?;
+    let actual = std::fs::symlink_metadata(mounted.join("etc"))?;
+    if !actual.is_dir() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        bail!("bootc did not mount the active deployment's persistent /etc");
+    }
+    Ok(())
+}
+
 #[enum_dispatch(Module)]
 pub trait PostInstallModule {
     #[must_use]
@@ -152,11 +163,22 @@ pub enum Module {
 mod tests {
     use super::{
         Context, PostInstallModule, initial_setup::InitialSetup, keyboard::Keyboard,
-        language::Language, resolve_target_root,
+        language::Language, resolve_target_root, verify_mounted_etc,
     };
     use crate::backend::mounts::Mounts;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    #[test]
+    fn rejects_an_unrelated_or_transient_etc_before_configuration() {
+        let active = tempfile::tempdir().unwrap();
+        let mounted = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(active.path().join("etc")).unwrap();
+        assert!(verify_mounted_etc(active.path(), mounted.path()).is_err());
+        std::fs::create_dir_all(mounted.path().join("etc")).unwrap();
+        assert!(verify_mounted_etc(active.path(), mounted.path()).is_err());
+        assert!(verify_mounted_etc(active.path(), active.path()).is_ok());
+    }
 
     #[test]
     fn traditional_install_uses_the_chroot_root() {

@@ -7,6 +7,31 @@ use std::{
 
 use color_eyre::eyre::{Context as _, bail, eyre};
 
+pub(crate) fn finish_cleanup(
+    result: color_eyre::Result<()>,
+    cleanup: color_eyre::Result<()>,
+) -> color_eyre::Result<()> {
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => {
+            let message = format!("{error}; cleanup also failed: {cleanup:#}");
+            Err(error.wrap_err(message))
+        }
+        (Err(error), _) => Err(error),
+        (Ok(()), cleanup) => cleanup,
+    }
+}
+
+pub(crate) fn release_mountpoint(
+    result: color_eyre::Result<()>,
+    path: &Path,
+) -> color_eyre::Result<()> {
+    // A partial mount can still expose the installed filesystem. Never descend into it.
+    finish_cleanup(
+        result,
+        std::fs::remove_dir(path).wrap_err("removing mount point"),
+    )
+}
+
 /// Ignore errors about nonexisting files.
 pub fn exist_then<T: Default>(r: std::io::Result<T>) -> std::io::Result<T> {
     match r {

@@ -92,13 +92,12 @@ impl DiskProvisionerModule for Repart {
                             let mut parts = mount_point.splitn(2, ':');
                             let fst = parts.next()?.to_owned();
                             let snd = parts.next().map(std::borrow::ToOwned::to_owned);
-                            Some(std::io::Result::Ok(Mount {
-                                label: label.clone(),
-                                partition: PathBuf::from(node),
-                                mountpoint: PathBuf::from(fst),
-                                options: snd.unwrap_or_default(),
-                                fstype: fstype.clone(),
-                                encryption_type: match encrypt {
+                            Some(std::io::Result::Ok(Mount::new(
+                                PathBuf::from(node),
+                                PathBuf::from(fst),
+                                snd.unwrap_or_default(),
+                                fstype.clone(),
+                                match encrypt {
                                     EncryptOption::Off => None,
                                     EncryptOption::KeyFile => Some(EncryptionOption::KeyFile),
                                     EncryptOption::Tpm2 => Some(EncryptionOption::Tpm2),
@@ -106,11 +105,8 @@ impl DiskProvisionerModule for Repart {
                                         Some(EncryptionOption::KeyFileTpm2)
                                     }
                                 },
-                                gpt_type: std::cell::OnceCell::default(),
-                                // gpt_type: Some(partition_types::Type::from(
-                                //     Uuid::from_str(part_type).unwrap(),
-                                // )),
-                            }))
+                                label.clone(),
+                            )))
                         })
                     },
                 )
