@@ -1,3 +1,4 @@
+use crate::backend::util::fs::{finish_cleanup, release_mountpoint};
 use crate::{
     backend::{mounts::generate_cryptdata, provisioners::filesystem::FileSystemProvisionerModule},
     prelude::*,
@@ -13,6 +14,47 @@ pub struct Bootc {
 }
 
 impl Bootc {
+    fn has_mount(help: &str) -> bool {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some("mount"))
+    }
+
+    pub(crate) fn use_deployment_mount(&self) -> Result<bool> {
+        if !self.args.iter().any(|arg| arg == "--skip-finalize") {
+            return Ok(false);
+        }
+        let help = Command::new("bootc").args(["install", "--help"]).output()?;
+        if !help.status.success() {
+            bail!(
+                "could not determine bootc install capabilities: {}",
+                help.status
+            );
+        }
+        Ok(Self::has_mount(std::str::from_utf8(&help.stdout)?))
+    }
+
+    pub(crate) fn with_deployment<R, F>(sysroot: &Path, mut run: R, configure: F) -> Result<()>
+    where
+        R: FnMut(&mut Command) -> Result<()>,
+        F: FnOnce(&Path) -> Result<()>,
+    {
+        // TempDir's recursive cleanup must never traverse a still-mounted deployment.
+        let target = tempfile::Builder::new()
+            .prefix(".readymade-deployment-")
+            .tempdir_in(sysroot)?
+            .keep();
+        let inside = Path::new("/").join(target.strip_prefix(sysroot)?);
+        let result = run(Command::new("bootc")
+            .args(["install", "mount", "--sysroot"])
+            .arg(sysroot)
+            .arg("--latest")
+            .arg(&target))
+        .and_then(|()| configure(&inside));
+        let unmount = run(Command::new("umount").args(["-R", "--"]).arg(&target));
+        let result = finish_cleanup(result, unmount.wrap_err("unmounting the bootc deployment"));
+        release_mountpoint(result, &target)
+    }
+
     /// Call bootc to copy the contents of the container into the target.
     ///
     /// The caller must verify that `self.copy_mode.is_bootc()`.
@@ -53,9 +95,7 @@ impl Bootc {
     /// Complete an installation started with `bootc install to-filesystem
     /// --skip-finalize`.
     ///
-    /// Post-install modules modify the active OSTree deployment selected by
-    /// `postinstall::resolve_target_root`; the official finalizer then completes
-    /// bootloader and deployment bookkeeping without discarding those changes.
+    /// Finalize the physical sysroot only after post-install mounts have gone away.
     fn bootc_finalize(mountpoint: &Path) -> Result<()> {
         let status = Self::bootc_finalize_command(mountpoint)
             .status()
@@ -71,63 +111,175 @@ impl Bootc {
         command.args(["install", "finalize"]).arg(mountpoint);
         command
     }
-}
 
-impl FileSystemProvisionerModule for Bootc {
-    fn run(&self, playbook: &crate::playbook::Playbook, mounts: &Mounts) -> Result<()> {
+    fn with_sysroot<F>(
+        playbook: &crate::playbook::Playbook,
+        mounts: &Mounts,
+        action: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path) -> Result<()>,
+    {
         // bootc overlays /tmp with a private tmpfs while preparing an external
         // source image. A target mounted below /tmp would become hidden, and
         // the subsequent unmount would fail with EINVAL. /run remains visible
         // for the complete bootc invocation.
-        let tmproot = tempfile::Builder::new()
+        let root = tempfile::Builder::new()
             .prefix("readymade-bootc-")
-            .tempdir_in("/run")?;
-        let bootc_rootfs_mountpoint = tmproot.path();
-        mounts.mount_all(
-            bootc_rootfs_mountpoint,
-            playbook
-                .encryption
-                .as_ref()
-                .map(|e| e.encryption_key.as_str()),
-        )?;
-
-        self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
-
-        mounts
-            .umount_all(bootc_rootfs_mountpoint)
-            .wrap_err("unmounting target filesystems after bootc")?;
-        Ok(())
-    }
-
-    fn cleanup(&self, playbook: &crate::playbook::Playbook, mounts: &Mounts) -> Result<()> {
-        let tmproot = tempfile::Builder::new()
-            .prefix("readymade-bootc-cleanup-")
-            .tempdir_in("/run")?;
-        let bootc_rootfs_mountpoint = tmproot.path();
-        mounts
+            .tempdir_in("/run")?
+            .keep();
+        let result = mounts
             .mount_all(
-                bootc_rootfs_mountpoint,
+                &root,
                 playbook
                     .encryption
                     .as_ref()
                     .map(|e| e.encryption_key.as_str()),
             )
-            .wrap_err("mounting target filesystems for bootc cleanup")?;
-        Self::bootc_finalize(bootc_rootfs_mountpoint)?;
+            .wrap_err("mounting target filesystems for bootc")
+            .and_then(|()| action(&root));
         // Finalize may already have remounted or detached the target. The
         // Mount abstraction treats EINVAL/ENOENT as an idempotent success.
-        mounts
-            .umount_all(bootc_rootfs_mountpoint)
-            .wrap_err("unmounting target filesystems after bootc finalize")?;
-        Ok(())
+        let unmounted = mounts.umount_all(&root);
+        let result = finish_cleanup(
+            result,
+            unmounted.wrap_err("unmounting target filesystems after bootc"),
+        );
+        release_mountpoint(result, &root)
+    }
+}
+
+impl FileSystemProvisionerModule for Bootc {
+    fn run(&self, playbook: &crate::playbook::Playbook, mounts: &Mounts) -> Result<()> {
+        Self::with_sysroot(playbook, mounts, |root| {
+            self.bootc_copy(root, generate_cryptdata(mounts)?)
+        })
+    }
+
+    fn cleanup(&self, playbook: &crate::playbook::Playbook, mounts: &Mounts) -> Result<()> {
+        Self::with_sysroot(playbook, mounts, Self::bootc_finalize)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Bootc;
+    use color_eyre::eyre::eyre;
     use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn only_the_install_mount_subcommand_enables_the_new_path() {
+        assert!(Bootc::has_mount(
+            "Commands:\n  mount    Mount a deployment\n"
+        ));
+        assert!(!Bootc::has_mount(
+            "  to-filesystem    Install to a mount point\n  mount-other\n"
+        ));
+    }
+
+    #[test]
+    fn unmounts_the_offline_deployment_even_when_postinstall_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut commands = Vec::new();
+        let result = Bootc::with_deployment(
+            root.path(),
+            |command| {
+                commands.push(
+                    std::iter::once(command.get_program())
+                        .chain(command.get_args())
+                        .map(OsStr::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+            |target| {
+                assert!(target.is_absolute());
+                assert!(root.path().join(target.strip_prefix("/").unwrap()).is_dir());
+                Err(eyre!("postinstall failed"))
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "postinstall failed");
+        let [mount, unmount] = commands.as_slice() else {
+            panic!("expected a mount and an unmount");
+        };
+        let target = mount.last().unwrap();
+        assert_eq!(
+            *mount,
+            ["bootc", "install", "mount", "--sysroot"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain([root.path().as_os_str(), OsStr::new("--latest"), target])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            *unmount,
+            [
+                OsStr::new("umount"),
+                OsStr::new("-R"),
+                OsStr::new("--"),
+                target
+            ]
+        );
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_cleanup_preserves_both_errors_and_the_target_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let result = Bootc::with_deployment(
+            root.path(),
+            |command| {
+                if command.get_program() == "umount" {
+                    return Err(eyre!("device busy"));
+                }
+                Ok(())
+            },
+            |inside| {
+                let target = root.path().join(inside.strip_prefix("/")?);
+                std::fs::write(target.join("preserve"), "user data")?;
+                Err(eyre!("configuration failed"))
+            },
+        );
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("configuration failed"));
+        assert!(message.contains("device busy"));
+        let target = root
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(target.join("preserve")).unwrap(),
+            "user data"
+        );
+    }
+
+    #[test]
+    fn mount_and_unmount_failures_stop_the_installation() {
+        for failure in ["bootc", "umount"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut configured = false;
+            let result = Bootc::with_deployment(
+                root.path(),
+                |command| {
+                    if command.get_program() == failure {
+                        return Err(eyre!("command failed"));
+                    }
+                    Ok(())
+                },
+                |_| {
+                    configured = true;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(configured, failure == "umount");
+        }
+    }
 
     #[test]
     fn finalizes_the_customized_target_with_bootc() {
