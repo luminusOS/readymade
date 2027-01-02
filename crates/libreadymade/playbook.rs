@@ -5,7 +5,7 @@
 //! since it is relatively low-level and specific to a particular install (ex. hardcoded disk paths).
 
 use crate::backend::postinstall::{
-    Module, PostInstallModule, resolve_target_root, verify_mounted_etc,
+    Module, PostInstallModule, composefs_deployment, resolve_target_root, verify_mounted_etc,
 };
 use crate::backend::provisioners::disk::DiskProvisionerModule;
 use crate::backend::provisioners::filesystem::{
@@ -112,7 +112,16 @@ impl Playbook {
         // todo: maybe use a guard here
         let result = (|| {
             let mount_deployment = match &self.filesystem_provisioner {
-                Some(FileSystemProvisioner::Bootc(bootc)) => bootc.use_deployment_mount()?,
+                Some(FileSystemProvisioner::Bootc(bootc)) => {
+                    if bootc.uses_composefs()
+                        && self.postinstall.iter().any(|module| {
+                            !matches!(module, Module::Language(_) | Module::Keyboard(_))
+                        })
+                    {
+                        bail!("unsupported post-install module for a read-only composefs root");
+                    }
+                    bootc.use_deployment_mount()?
+                }
                 _ => false,
             };
             let mounts = self.disk_provisioner.run(self)?;
@@ -203,10 +212,19 @@ impl Playbook {
             );
         }
 
-        let active = resolve_target_root(Path::new("/"))?;
-        if let Some(mounted) = deployment {
-            verify_mounted_etc(&active, mounted)?;
-        }
+        let active = match &self.filesystem_provisioner {
+            Some(FileSystemProvisioner::Bootc(bootc)) if bootc.uses_composefs() => {
+                let mounted = deployment.ok_or_else(|| eyre!("missing bootc deployment mount"))?;
+                composefs_deployment(Path::new("/"), mounted)?
+            }
+            _ => {
+                let active = resolve_target_root(Path::new("/"))?;
+                if let Some(mounted) = deployment {
+                    verify_mounted_etc(&active, mounted)?;
+                }
+                active
+            }
+        };
         let mut context = crate::backend::postinstall::Context {
             destination_disk: self.destination_disk.clone(),
             uefi: check_uefi(),

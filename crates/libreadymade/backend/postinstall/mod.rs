@@ -38,9 +38,8 @@ pub struct Context {
     pub uefi: bool,
     /// Root of the system that will actually boot.
     ///
-    /// For a traditional installation this is `/`. A bootc filesystem is an
-    /// OSTree sysroot, so `/` is only the storage root and the bootable system
-    /// lives below `/ostree/deploy/.../deploy/<checksum>.<serial>`.
+    /// Bootc modules may receive a mounted deployment with a writable `/etc`
+    /// and a read-only root.
     pub root: PathBuf,
     // pub esp_partition: Option<String>,
     // Installs should always have an xbootldr partition
@@ -133,6 +132,50 @@ pub(crate) fn verify_mounted_etc(active: &Path, mounted: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn composefs_deployment(sysroot: &Path, mounted: &Path) -> Result<PathBuf> {
+    let root = sysroot.canonicalize()?;
+    let deployments = root.join("state/deploy");
+    if deployments.canonicalize()? != deployments {
+        bail!("unexpected symlink in composefs state path");
+    }
+    let mut selected = None;
+    for entry in std::fs::read_dir(&deployments)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| eyre!("invalid composefs deployment ID"))?;
+        if selected.is_some()
+            || !kind.is_dir()
+            || id.len() != 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            bail!("invalid or ambiguous composefs deployment");
+        }
+        let images = root.join("composefs/images");
+        let image = images.join(&id);
+        let object = Path::new("objects").join(&id[..2]).join(&id[2..]);
+        let expected = root.join("composefs").join(&object);
+        if images.canonicalize()? != images
+            || image.read_link()? != Path::new("..").join(object)
+            || image.canonicalize()? != expected
+            || !expected.is_file()
+        {
+            bail!("invalid composefs image");
+        }
+        selected = Some(entry.path());
+    }
+    let state = selected.ok_or_else(|| eyre!("no composefs deployment found"))?;
+    verify_mounted_etc(&state, mounted)?;
+    Ok(mounted.to_owned())
+}
+
 #[enum_dispatch(Module)]
 pub trait PostInstallModule {
     #[must_use]
@@ -168,6 +211,41 @@ mod tests {
     use crate::backend::mounts::Mounts;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    #[test]
+    fn composefs_needs_one_persistent_deployment_and_a_matching_etc() {
+        let sysroot = tempfile::tempdir().unwrap();
+        let root = sysroot.path();
+        std::fs::create_dir(root.join("ostree")).unwrap();
+        let id = "a".repeat(128);
+        let state = root.join("state/deploy").join(&id);
+        std::fs::create_dir_all(state.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("composefs/images")).unwrap();
+        let object = format!("objects/aa/{}", &id[2..]);
+        let image = root.join("composefs/images").join(&id);
+        std::fs::create_dir_all(root.join("composefs/objects/aa")).unwrap();
+        std::fs::write(root.join("composefs").join(&object), "image").unwrap();
+        symlink(format!("../{object}"), &image).unwrap();
+        let mounted = tempfile::tempdir().unwrap();
+        std::fs::create_dir(mounted.path().join("etc")).unwrap();
+        assert!(super::composefs_deployment(root, mounted.path()).is_err());
+        assert_eq!(super::composefs_deployment(root, &state).unwrap(), state);
+        std::fs::remove_file(&image).unwrap();
+        symlink("/etc/passwd", &image).unwrap();
+        assert!(super::composefs_deployment(root, &state).is_err());
+        std::fs::remove_file(&image).unwrap();
+        symlink(format!("../{object}"), &image).unwrap();
+        let other = root.join("state/deploy").join("b".repeat(128));
+        std::fs::create_dir(&other).unwrap();
+        assert!(super::composefs_deployment(root, &state).is_err());
+        std::fs::remove_dir(&other).unwrap();
+        symlink(&state, &other).unwrap();
+        assert!(super::composefs_deployment(root, &state).is_err());
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_dir(state.join("etc")).unwrap();
+        symlink(mounted.path().join("etc"), state.join("etc")).unwrap();
+        assert!(super::composefs_deployment(root, mounted.path()).is_err());
+    }
 
     #[test]
     fn rejects_an_unrelated_or_transient_etc_before_configuration() {

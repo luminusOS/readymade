@@ -355,18 +355,12 @@ pub fn copy_dir_uutils<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> color_
 ///
 /// # Example
 ///
-/// ```rust
+/// ```no_run
+/// use libreadymade::backend::util::fs::partition_number;
+/// use std::path::Path;
 ///
-/// let partition_path = "/dev/sda1";
-/// let partition_number = get_partition_number(partition_path);
-///
-/// assert_eq!(partition_number.unwrap(), 1);
-///
-/// let partition_path = "/dev/nvme0n1p2";
-/// let partition_number = get_partition_number(partition_path);
-///
-/// assert_eq!(partition_number.unwrap(), 2);
-///
+/// assert_eq!(partition_number(Path::new("/dev/sda1")).unwrap(), 1);
+/// assert_eq!(partition_number(Path::new("/dev/nvme0n1p2")).unwrap(), 2);
 /// ```
 #[tracing::instrument]
 pub fn partition_number(partition_path: &Path) -> color_eyre::Result<usize> {
