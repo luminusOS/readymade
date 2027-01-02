@@ -14,13 +14,24 @@ pub struct Bootc {
 }
 
 impl Bootc {
+    /// Native Composefs uses the mounted persistent configuration and inline finalization.
+    pub const COMPOSEFS_POSTINSTALL: bool = true;
+
+    pub(crate) fn uses_composefs(&self) -> bool {
+        self.args.iter().any(|arg| arg == "--composefs-backend")
+    }
+
     fn has_mount(help: &str) -> bool {
         help.lines()
             .any(|line| line.split_whitespace().next() == Some("mount"))
     }
 
     pub(crate) fn use_deployment_mount(&self) -> Result<bool> {
-        if !self.args.iter().any(|arg| arg == "--skip-finalize") {
+        let deferred = self.args.iter().any(|arg| arg == "--skip-finalize");
+        if self.uses_composefs() && deferred {
+            bail!("native composefs requires to-filesystem to finalize the installation");
+        }
+        if !deferred && !self.uses_composefs() {
             return Ok(false);
         }
         let help = Command::new("bootc").args(["install", "--help"]).output()?;
@@ -30,7 +41,11 @@ impl Bootc {
                 help.status
             );
         }
-        Ok(Self::has_mount(std::str::from_utf8(&help.stdout)?))
+        let supported = Self::has_mount(std::str::from_utf8(&help.stdout)?);
+        if self.uses_composefs() && !supported {
+            bail!("native composefs requires bootc install mount");
+        }
+        Ok(supported)
     }
 
     pub(crate) fn with_deployment<R, F>(sysroot: &Path, mut run: R, configure: F) -> Result<()>
@@ -157,6 +172,10 @@ impl FileSystemProvisionerModule for Bootc {
     }
 
     fn cleanup(&self, playbook: &crate::playbook::Playbook, mounts: &Mounts) -> Result<()> {
+        // bootc 1.17's separate install finalize command requires an OSTree deployment.
+        if self.uses_composefs() {
+            return Ok(());
+        }
         Self::with_sysroot(playbook, mounts, Self::bootc_finalize)
     }
 }
